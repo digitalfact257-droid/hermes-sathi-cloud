@@ -226,6 +226,37 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def do_POST(self):
+        if self.path.startswith("/telegram"):
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            raw_body = self.rfile.read(length) if length > 0 else b""
+            secret_hdr = self.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+            # Forward Telegram webhook update to internal Hermes Telegram adapter (port 8443)
+            import time
+            last_err = None
+            for _ in range(18):
+                try:
+                    req = urllib.request.Request(
+                        "http://127.0.0.1:8443/telegram",
+                        data=raw_body,
+                        headers={
+                            "Content-Type": self.headers.get("Content-Type", "application/json"),
+                            "X-Telegram-Bot-Api-Secret-Token": secret_hdr,
+                        },
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=20) as resp:
+                        r_body = resp.read()
+                        self.send_response(resp.status)
+                        self.send_header("Content-Length", str(len(r_body)))
+                        self.end_headers()
+                        self.wfile.write(r_body)
+                        return
+                except Exception as exc:
+                    last_err = exc
+                    time.sleep(1.0)
+            self._send_json({"error": f"hermes warming up: {last_err}"}, 503)
+            return
+
         if self.path.startswith("/esp32_voice"):
             key = self.headers.get("X-Sathi-Key", "")
             if BRIDGE_SECRET and key != BRIDGE_SECRET and f"key={BRIDGE_SECRET}" not in self.path:

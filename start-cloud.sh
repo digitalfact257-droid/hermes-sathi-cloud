@@ -5,6 +5,10 @@ export HOME=/opt/data
 export HERMES_HOME=/opt/data
 export GOOGLE_API_KEY="${GOOGLE_API_KEY:-${GEMINI_API_KEY:-}}"
 export API_SERVER_KEY="${API_SERVER_KEY:-$(python3 -c 'import secrets; print(secrets.token_hex(24))')}"
+export TELEGRAM_WEBHOOK_URL="${TELEGRAM_WEBHOOK_URL:-https://hermes-sathi-cloud.onrender.com/telegram}"
+export TELEGRAM_WEBHOOK_PORT="${TELEGRAM_WEBHOOK_PORT:-8443}"
+export TELEGRAM_WEBHOOK_HOST="${TELEGRAM_WEBHOOK_HOST:-127.0.0.1}"
+export TELEGRAM_WEBHOOK_SECRET="${TELEGRAM_WEBHOOK_SECRET:-sathi_tg_hook_sec_2026_x9k2}"
 export PATH="/command:/package/admin/s6/command:/opt/hermes/bin:/opt/hermes/.venv/bin:/opt/data/.local/bin:${PATH}"
 
 # 1. Seed /opt/data directories & defaults cleanly as root
@@ -36,7 +40,14 @@ tg_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 tg_users = os.environ.get("TELEGRAM_ALLOWED_USERS", "").strip()
 model_name = os.environ.get("HERMES_MODEL", "").strip()
 
-lines = [f"API_SERVER_KEY={api_key_srv}", "API_SERVER_HOST=127.0.0.1"]
+lines = [
+    f"API_SERVER_KEY={api_key_srv}",
+    "API_SERVER_HOST=127.0.0.1",
+    f"TELEGRAM_WEBHOOK_URL={os.environ['TELEGRAM_WEBHOOK_URL']}",
+    f"TELEGRAM_WEBHOOK_PORT={os.environ['TELEGRAM_WEBHOOK_PORT']}",
+    f"TELEGRAM_WEBHOOK_HOST={os.environ['TELEGRAM_WEBHOOK_HOST']}",
+    f"TELEGRAM_WEBHOOK_SECRET={os.environ['TELEGRAM_WEBHOOK_SECRET']}",
+]
 if gemini_key:
     lines.append(f"GEMINI_API_KEY={gemini_key}")
     lines.append(f"GOOGLE_API_KEY={gemini_key}")
