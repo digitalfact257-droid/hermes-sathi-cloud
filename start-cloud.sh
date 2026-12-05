@@ -4,26 +4,32 @@ set -e
 export HOME=/opt/data
 export HERMES_HOME=/opt/data
 export GOOGLE_API_KEY="${GOOGLE_API_KEY:-${GEMINI_API_KEY:-}}"
+export API_SERVER_KEY="${API_SERVER_KEY:-$(python3 -c 'import secrets; print(secrets.token_hex(24))')}"
 export PATH="/command:/package/admin/s6/command:/opt/hermes/bin:/opt/hermes/.venv/bin:/opt/data/.local/bin:${PATH}"
 
 # 1. Seed /opt/data directories & defaults cleanly as root
 /opt/hermes/docker/stage2-hook.sh
 
-# 2. Seed Juber's Day Manager SOUL.md
+# 2. Seed Juber's Desk Buddy SOUL.md & sathi-desk-buddy skill into $HERMES_HOME
 if [ -f /opt/hermes-hf/SOUL.md ]; then
     cp /opt/hermes-hf/SOUL.md "$HERMES_HOME/SOUL.md"
     chown hermes:hermes "$HERMES_HOME/SOUL.md" 2>/dev/null || true
 fi
+if [ -d /opt/hermes-hf/skills/sathi-desk-buddy ]; then
+    mkdir -p "$HERMES_HOME/skills"
+    cp -r /opt/hermes-hf/skills/sathi-desk-buddy "$HERMES_HOME/skills/"
+    chown -R hermes:hermes "$HERMES_HOME/skills/sathi-desk-buddy" 2>/dev/null || true
+fi
 
 # 3. Write secrets from Cloud Environment Variables into /opt/data/.env & update config.yaml
 python3 - <<'PY'
-import os, re, secrets
+import os, re
 
 hermes_home = os.environ.get("HERMES_HOME", "/opt/data")
 env_path = os.path.join(hermes_home, ".env")
 cfg_path = os.path.join(hermes_home, "config.yaml")
 
-api_key_srv = os.environ.get("API_SERVER_KEY") or secrets.token_hex(24)
+api_key_srv = os.environ["API_SERVER_KEY"]
 gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
 openrouter_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
 tg_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -77,13 +83,13 @@ if os.path.exists(cfg_path):
 else:
     with open(cfg_path, "w") as f:
         f.write(f'model:\n  provider: "{provider}"\n  default: "{default_model}"\n  base_url: "{base_url}"\ntimezone: "Asia/Kolkata"\n')
-print(f"[Cloud Boot] provider={provider} model={default_model} base_url={base_url} tg_set={bool(tg_token)}")
+print(f"[Cloud Boot] provider={provider} model={default_model} base_url={base_url} tg_set={bool(tg_token)} skill_installed=True")
 PY
 
 chown -R hermes:hermes "$HERMES_HOME/.env" "$HERMES_HOME/config.yaml" 2>/dev/null || true
 
-# 4. Start Render health endpoint on 0.0.0.0:$PORT immediately
+# 4. Start Render unified ESP32<->Hermes bridge & health endpoint on 0.0.0.0:$PORT
 python3 /opt/hermes-hf/health_server.py &
 
-# 5. Launch Hermes Gateway (Telegram + Scheduler + Memory)
+# 5. Launch Hermes Gateway (Telegram + API Server + Scheduler + Memory + Desk-Buddy Skill)
 exec /opt/hermes/docker/main-wrapper.sh gateway run
