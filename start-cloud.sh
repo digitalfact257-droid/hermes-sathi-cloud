@@ -3,6 +3,7 @@ set -e
 
 export HOME=/opt/data
 export HERMES_HOME=/opt/data
+export GOOGLE_API_KEY="${GOOGLE_API_KEY:-${GEMINI_API_KEY:-}}"
 export PATH="/command:/package/admin/s6/command:/opt/hermes/bin:/opt/hermes/.venv/bin:/opt/data/.local/bin:${PATH}"
 
 # 1. Seed /opt/data directories & defaults cleanly as root
@@ -47,12 +48,15 @@ os.chmod(env_path, 0o600)
 if gemini_key and not openrouter_key:
     provider = "gemini"
     default_model = model_name or "gemini-2.5-flash"
+    base_url = "https://generativelanguage.googleapis.com/v1beta"
 elif openrouter_key:
     provider = "openrouter"
     default_model = model_name or "google/gemini-2.5-flash-preview:free"
+    base_url = "https://openrouter.ai/api/v1"
 else:
     provider = "auto"
     default_model = model_name or "gemini-2.5-flash"
+    base_url = "https://generativelanguage.googleapis.com/v1beta"
 
 if os.path.exists(cfg_path):
     with open(cfg_path, "r") as f:
@@ -62,14 +66,18 @@ if os.path.exists(cfg_path):
         txt = re.sub(r'(?m)^(\s*provider:\s*).*$', f'\\g<1>"{provider}"', txt, count=1)
     else:
         txt = re.sub(r'(?m)^(model:\s*\n)', f'\\g<1>  provider: "{provider}"\n', txt, count=1)
+    if re.search(r'(?m)^\s*base_url:\s*', txt):
+        txt = re.sub(r'(?m)^(\s*base_url:\s*).*$', f'\\g<1>"{base_url}"', txt, count=1)
+    else:
+        txt = re.sub(r'(?m)^(\s*provider:\s*.*\n)', f'\\g<1>  base_url: "{base_url}"\n', txt, count=1)
     if not re.search(r'(?m)^timezone:\s*', txt):
         txt += '\ntimezone: "Asia/Kolkata"\n'
     with open(cfg_path, "w") as f:
         f.write(txt)
 else:
     with open(cfg_path, "w") as f:
-        f.write(f'model:\n  provider: "{provider}"\n  default: "{default_model}"\n  api_mode: chat_completions\ntimezone: "Asia/Kolkata"\n')
-print(f"[Cloud Boot] provider={provider} model={default_model} tg_set={bool(tg_token)}")
+        f.write(f'model:\n  provider: "{provider}"\n  default: "{default_model}"\n  base_url: "{base_url}"\ntimezone: "Asia/Kolkata"\n')
+print(f"[Cloud Boot] provider={provider} model={default_model} base_url={base_url} tg_set={bool(tg_token)}")
 PY
 
 chown -R hermes:hermes "$HERMES_HOME/.env" "$HERMES_HOME/config.yaml" 2>/dev/null || true
