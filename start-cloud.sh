@@ -9,6 +9,9 @@ export TELEGRAM_WEBHOOK_URL="${TELEGRAM_WEBHOOK_URL:-https://hermes-sathi-cloud.
 export TELEGRAM_WEBHOOK_PORT="${TELEGRAM_WEBHOOK_PORT:-8443}"
 export TELEGRAM_WEBHOOK_HOST="${TELEGRAM_WEBHOOK_HOST:-127.0.0.1}"
 export TELEGRAM_WEBHOOK_SECRET="${TELEGRAM_WEBHOOK_SECRET:-sathi_tg_hook_sec_2026_x9k2}"
+export TELEGRAM_HOME_CHANNEL="${TELEGRAM_HOME_CHANNEL:-${TELEGRAM_ALLOWED_USERS%%,*}}"
+export TELEGRAM_HOME_CHANNEL="${TELEGRAM_HOME_CHANNEL:-6638808745}"
+export TELEGRAM_HOME_CHANNEL_NAME="${TELEGRAM_HOME_CHANNEL_NAME:-Juber}"
 export PATH="/command:/package/admin/s6/command:/opt/hermes/bin:/opt/hermes/.venv/bin:/opt/data/.local/bin:${PATH}"
 
 # 1. Seed /opt/data directories & defaults cleanly as root
@@ -38,6 +41,8 @@ gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
 openrouter_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
 tg_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 tg_users = os.environ.get("TELEGRAM_ALLOWED_USERS", "").strip()
+tg_home = os.environ.get("TELEGRAM_HOME_CHANNEL", "").strip() or (tg_users.split(",")[0].strip() if tg_users else "6638808745")
+tg_home_name = os.environ.get("TELEGRAM_HOME_CHANNEL_NAME", "Juber").strip() or "Juber"
 model_name = os.environ.get("HERMES_MODEL", "").strip()
 
 lines = [
@@ -57,6 +62,9 @@ if tg_token:
     lines.append(f"TELEGRAM_BOT_TOKEN={tg_token}")
 if tg_users:
     lines.append(f"TELEGRAM_ALLOWED_USERS={tg_users}")
+if tg_home:
+    lines.append(f"TELEGRAM_HOME_CHANNEL={tg_home}")
+    lines.append(f"TELEGRAM_HOME_CHANNEL_NAME={tg_home_name}")
 
 with open(env_path, "w") as f:
     f.write("\n".join(lines) + "\n")
