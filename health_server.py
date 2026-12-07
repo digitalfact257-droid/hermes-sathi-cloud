@@ -11,18 +11,220 @@ import datetime
 import json
 import os
 import re
+import sqlite3
 import struct
 import tempfile
 import threading
+import time
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERMES_HOME = os.environ.get("HERMES_HOME", "/opt/data")
 QUEUE_PATH = os.path.join(HERMES_HOME, "sathi_device_queue.json")
+SESSION_STATE_PATH = os.path.join(HERMES_HOME, "sathi_active_session.json")
 BRIDGE_SECRET = os.environ.get("SATHI_BRIDGE_KEY", "sathi_hermes_2026")
 ALLOWED_VOICES = {"Puck", "Kore", "Zephyr", "Fenrir"}
 _LOCK = threading.Lock()
+
+
+def _read_env_var(name, default=""):
+    val = os.environ.get(name, "").strip()
+    if val:
+        return val
+    try:
+        with open(os.path.join(HERMES_HOME, ".env")) as f:
+            for line in f:
+                if line.startswith(name + "="):
+                    return line.split("=", 1)[1].strip()
+    except Exception:
+        pass
+    return default
+
+
+def _send_telegram_direct(text):
+    """Send message directly to Juber on Telegram without waiting for bash tool."""
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    token = _read_env_var("TELEGRAM_BOT_TOKEN")
+    chat_id = _read_env_var("TELEGRAM_HOME_CHANNEL")
+    if not chat_id:
+        users = _read_env_var("TELEGRAM_ALLOWED_USERS")
+        chat_id = users.split(",")[0].strip() if users else "6638808745"
+    if not token:
+        print("[Telegram Direct] Missing TELEGRAM_BOT_TOKEN")
+        return False
+    try:
+        payload = json.dumps({"chat_id": chat_id, "text": clean}).encode("utf-8")
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+            ok = bool(res.get("ok"))
+            print(f"[Telegram Direct] sent={ok} len={len(clean)}")
+            return ok
+    except Exception as e:
+        print(f"[Telegram Direct] failed: {e}")
+        return False
+
+
+def _load_session_cache():
+    try:
+        with open(SESSION_STATE_PATH, "r") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                data.setdefault("tg_session_id", "")
+                data.setdefault("tg_session_key", "")
+                data.setdefault("tg_msg_count", 0)
+                data.setdefault("turns", [])
+                return data
+    except Exception:
+        pass
+    return {"tg_session_id": "", "tg_session_key": "", "tg_msg_count": 0, "turns": []}
+
+
+def _save_session_cache(data):
+    try:
+        os.makedirs(os.path.dirname(SESSION_STATE_PATH), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(SESSION_STATE_PATH))
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, SESSION_STATE_PATH)
+    except Exception:
+        pass
+
+
+def _inspect_hermes_tg_session():
+    """Safely read latest active Telegram session and its recent messages from state.db."""
+    db_path = os.path.join(HERMES_HOME, "state.db")
+    if not os.path.exists(db_path):
+        return "", "", 0, []
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5)
+        cur = con.cursor()
+        tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "sessions" not in tables:
+            con.close()
+            return "", "", 0, []
+
+        scols = [r[1] for r in cur.execute("PRAGMA table_info(sessions)")]
+        id_col = "session_id" if "session_id" in scols else ("id" if "id" in scols else scols[0])
+        key_col = "key" if "key" in scols else ("session_key" if "session_key" in scols else id_col)
+        src_col = "source" if "source" in scols else ("platform" if "platform" in scols else None)
+        ord_col = "updated_at" if "updated_at" in scols else ("started_at" if "started_at" in scols else "rowid")
+
+        if src_col:
+            row = cur.execute(
+                f"SELECT {id_col}, {key_col} FROM sessions WHERE {src_col} LIKE '%telegram%' OR {key_col} LIKE '%telegram%' ORDER BY {ord_col} DESC, rowid DESC LIMIT 1"
+            ).fetchone()
+        else:
+            row = cur.execute(
+                f"SELECT {id_col}, {key_col} FROM sessions WHERE {key_col} LIKE '%telegram%' ORDER BY {ord_col} DESC, rowid DESC LIMIT 1"
+            ).fetchone()
+
+        if not row:
+            con.close()
+            return "", "", 0, []
+
+        sess_id, sess_key = str(row[0] or ""), str(row[1] or "")
+        msgs = []
+        msg_count = 0
+        if "messages" in tables:
+            mcols = [r[1] for r in cur.execute("PRAGMA table_info(messages)")]
+            msid = "session_id" if "session_id" in mcols else None
+            rcol = "role" if "role" in mcols else None
+            ccol = "content" if "content" in mcols else ("text" if "text" in mcols else None)
+            if msid and rcol and ccol:
+                msg_count = cur.execute(f"SELECT COUNT(*) FROM messages WHERE {msid}=?", (sess_id,)).fetchone()[0]
+                mrows = cur.execute(
+                    f"SELECT {rcol}, {ccol} FROM messages WHERE {msid}=? ORDER BY rowid DESC LIMIT 14",
+                    (sess_id,),
+                ).fetchall()
+                for mr, mc in reversed(mrows):
+                    if mr in ("user", "assistant") and mc and isinstance(mc, str):
+                        txt = mc.strip()
+                        if txt.startswith("/new") or txt.startswith("/reset") or txt.startswith("/clear"):
+                            msgs = []
+                            continue
+                        msgs.append({"role": mr, "content": txt[:400]})
+        con.close()
+        return sess_id, sess_key, int(msg_count), msgs
+    except Exception as e:
+        print(f"[SessionSync] db inspect err: {e}")
+        return "", "", 0, []
+
+
+def _sync_session_and_history():
+    """Return (tg_sess_id, tg_sess_key, recent_turns) synchronized with Telegram /new /reset /clear."""
+    with _LOCK:
+        cache = _load_session_cache()
+        db_id, db_key, db_cnt, db_msgs = _inspect_hermes_tg_session()
+
+        # If Telegram started a brand new session (/new, /reset) OR DB messages were cleared -> wipe voice cache!
+        if db_id and cache.get("tg_session_id") and db_id != cache["tg_session_id"]:
+            print(f"[SessionSync] New Telegram session detected ({cache['tg_session_id']} -> {db_id}), resetting memory")
+            cache["turns"] = []
+        elif db_id == cache.get("tg_session_id") and db_cnt < cache.get("tg_msg_count", 0):
+            print("[SessionSync] Telegram session DB cleared, resetting memory")
+            cache["turns"] = []
+
+        if db_id:
+            cache["tg_session_id"] = db_id
+            cache["tg_session_key"] = db_key or db_id
+            cache["tg_msg_count"] = db_cnt
+            _save_session_cache(cache)
+
+        combined = []
+        seen = set()
+        for m in db_msgs[-10:]:
+            sig = (m["role"], m["content"][:80])
+            if sig not in seen:
+                seen.add(sig)
+                combined.append(m)
+        for m in cache.get("turns", [])[-10:]:
+            sig = (m.get("role", ""), m.get("content", "")[:80])
+            if sig not in seen:
+                seen.add(sig)
+                combined.append(m)
+        return cache.get("tg_session_id", ""), cache.get("tg_session_key", ""), combined[-12:]
+
+
+def _append_session_turn(user_text, assistant_text):
+    with _LOCK:
+        cache = _load_session_cache()
+        turns = cache.get("turns", [])
+        if user_text:
+            turns.append({"role": "user", "content": user_text[:350]})
+        if assistant_text:
+            turns.append({"role": "assistant", "content": assistant_text[:350]})
+        cache["turns"] = turns[-16:]
+        _save_session_cache(cache)
+
+
+def _clear_all_session_memory():
+    """Wipe voice session cache AND clear active session messages in state.db if present."""
+    with _LOCK:
+        cache = _load_session_cache()
+        old_id = cache.get("tg_session_id", "")
+        cache["turns"] = []
+        cache["tg_msg_count"] = 0
+        _save_session_cache(cache)
+        db_path = os.path.join(HERMES_HOME, "state.db")
+        if old_id and os.path.exists(db_path):
+            try:
+                con = sqlite3.connect(db_path, timeout=2.0)
+                cur = con.cursor()
+                cur.execute("DELETE FROM messages WHERE session_id=?", (old_id,))
+                con.commit()
+                con.close()
+                print(f"[SessionSync] Cleared DB messages for session {old_id}")
+            except Exception as e:
+                print(f"[SessionSync] DB clear note: {e}")
 
 
 def _ist_now_str():
@@ -313,33 +515,34 @@ def _gemini_tts_to_8k_audio(text, voice_name="Puck", gain_pct=75, fmt="adpcm"):
 
 
 def _ask_hermes_unified(transcript, user_name="Juber"):
-    """Send SathiBot hardware voice turn into live Hermes Agent Gateway (shares memory/skills/Telegram)."""
-    api_srv_key = os.environ.get("API_SERVER_KEY", "").strip()
-    if not api_srv_key:
-        try:
-            with open(os.path.join(HERMES_HOME, ".env")) as f:
-                for line in f:
-                    if line.startswith("API_SERVER_KEY="):
-                        api_srv_key = line.split("=", 1)[1].strip()
-        except Exception:
-            pass
+    """Send SathiBot hardware voice turn into live Hermes Agent Gateway with active Telegram session & memory."""
+    api_srv_key = _read_env_var("API_SERVER_KEY")
     if not api_srv_key:
         return None
 
+    tg_sess_id, tg_sess_key, history = _sync_session_and_history()
     clean_user = _clean_ascii_hinglish(user_name) or "Juber"
-    user_msg = (
+    sys_msg = (
         f"[SOURCE: SATHIBOT_HARDWARE_VOICE | ExactTime: {_ist_now_str()} | User: {clean_user}]\n"
-        f"{clean_user} spoke aloud to SathiBot hardware: \"{transcript}\"\n\n"
-        "Instructions: Reply in clear, warm, ASCII Roman Hinglish (no markdown, no asterisks, no emojis, no Devanagari, max 190 chars). "
-        "Use your sathi-desk-buddy skill / memory / terminal tools if asked to save tasks/reminders or send Telegram (`sathi_ctl.py telegram`). "
-        "Hardware OLED only has 3 modes ('face', 'dino', 'settings') + Wi-Fi 'portal'. Do NOT pretend to open clock/alarm/timer/weather on OLED. "
-        "Optionally append at very end ONLY if switching mode/voice/setting: "
-        "||CTRL:{\"mood\":\"happy\",\"openApp\":\"\",\"cmd\":\"\"}|| "
-        "(openApp: 'face'|'dino'|'settings'|'portal'|''; cmd: 'tts_puck'|'tts_kore'|'tts_zeph'|'tts_fenr'|'tts_beep'|'vol_up'|'vol_down'|'hide_text'|'show_text'|'free_off'|'')."
+        "You are SathiBot (same unified AI brain & memory as Telegram @Indiasikshabot). "
+        "You MUST remember and use the previous conversation turns provided in chat history! "
+        "Reply in clear, warm, ASCII Roman Hinglish (no markdown, no asterisks, no emojis, no Devanagari, max 190 chars). "
+        "Important commands in ||CTRL:...|| at the VERY END of your reply:\n"
+        "- If user wants to send a message, note, summary, or reminder on Telegram (e.g. 'telegram pe bhejo', 'telegram me msg karo'), "
+        "PUT the full clear Telegram message inside \"tgMsg\": \"...\" (do NOT run sathi_ctl.py telegram separately, the bridge delivers tgMsg instantly!).\n"
+        "- If user says to delete/clear chat memory or start a fresh session, set \"clearMem\": true.\n"
+        "- Hardware OLED only has 'face', 'dino', 'settings', 'portal' modes.\n"
+        "Format: ||CTRL:{\"mood\":\"happy\",\"openApp\":\"\",\"cmd\":\"\",\"tgMsg\":\"\",\"clearMem\":false}||"
     )
+    msgs = [{"role": "system", "content": sys_msg}]
+    for h in history:
+        if h.get("role") in ("user", "assistant") and h.get("content"):
+            msgs.append({"role": h["role"], "content": h["content"]})
+    msgs.append({"role": "user", "content": f"{clean_user} (voice): {transcript}"})
+
     payload = json.dumps({
         "model": "hermes-agent",
-        "messages": [{"role": "user", "content": user_msg}],
+        "messages": msgs,
         "stream": False,
     }).encode("utf-8")
 
@@ -350,11 +553,12 @@ def _ask_hermes_unified(transcript, user_name="Juber"):
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {api_srv_key}",
-                "X-Hermes-Session-Id": "sathibot-juber-unified",
+                "X-Hermes-Session-Id": tg_sess_id or "sathibot-juber-unified",
+                "X-Hermes-Session-Key": tg_sess_key or "agent:main:telegram:dm:6638808745",
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=28) as resp:
             res = json.loads(resp.read().decode("utf-8"))
         content = res["choices"][0]["message"]["content"].strip()
         ctrl = {}
@@ -374,6 +578,8 @@ def _ask_hermes_unified(transcript, user_name="Juber"):
             "mood": str(ctrl.get("mood", "happy") or "happy"),
             "openApp": str(ctrl.get("openApp", "") or ""),
             "cmd": str(ctrl.get("cmd", "") or ""),
+            "tgMsg": str(ctrl.get("tgMsg", "") or "").strip(),
+            "clearMem": bool(ctrl.get("clearMem", False)),
         }
     except Exception as e:
         print(f"[Bridge] Hermes API fallback ({e})")
@@ -383,11 +589,22 @@ def _ask_hermes_unified(transcript, user_name="Juber"):
 def _fallback_gemini_reply(transcript, user_name="Juber"):
     gkey = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
     if not gkey:
-        return {"wake": True, "reply": "Hermes abhi start ho raha hai, ek second me try karo.", "mood": "happy"}
+        return {"wake": True, "reply": "Hermes abhi start ho raha hai, ek second me try karo.", "mood": "happy", "tgMsg": "", "clearMem": False}
+    _, _, history = _sync_session_and_history()
     clean_user = _clean_ascii_hinglish(user_name) or "Juber"
+    hist_txt = " | ".join(f"{h['role']}:{h['content'][:90]}" for h in history[-8:])
+    prompt = (
+        f"Tu SathiBot hai. Time: {_ist_now_str()}. User: {clean_user}. "
+        f"Previous chat memory: [{hist_txt}]. "
+        f"User now said by voice: '{transcript}'. "
+        "Remember previous chat memory accurately! "
+        "If user asks to send a Telegram message/note, put the message in tgMsg. "
+        "If user asks to clear/delete memory, set clearMem=true. "
+        "Reply ONLY JSON: {\"reply\":\"ASCII Roman Hinglish max 130 chars\",\"mood\":\"happy\",\"openApp\":\"\",\"cmd\":\"\",\"tgMsg\":\"\",\"clearMem\":false}"
+    )
     body = json.dumps({
-        "contents": [{"parts": [{"text": f"Tu SathiBot hai. Time: {_ist_now_str()}. User {clean_user} said: '{transcript}'. Short ASCII Roman Hinglish reply (max 120 chars, no emojis)."}]}],
-        "generationConfig": {"maxOutputTokens": 120},
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": 180},
     }).encode("utf-8")
     for model in ("gemini-3.1-flash-lite-preview", "gemini-2.5-flash"):
         try:
@@ -406,10 +623,19 @@ def _fallback_gemini_reply(transcript, user_name="Juber"):
                     txt = p["text"].strip()
                     break
             if txt:
-                return {"wake": True, "reply": _clean_ascii_hinglish(txt)[:140], "mood": "happy"}
+                p = json.loads(txt)
+                return {
+                    "wake": True,
+                    "reply": _clean_ascii_hinglish(p.get("reply", ""))[:150] or "Haan bhai suna!",
+                    "mood": str(p.get("mood", "happy") or "happy"),
+                    "openApp": str(p.get("openApp", "") or ""),
+                    "cmd": str(p.get("cmd", "") or ""),
+                    "tgMsg": str(p.get("tgMsg", "") or "").strip(),
+                    "clearMem": bool(p.get("clearMem", False)),
+                }
         except Exception:
             continue
-    return {"wake": True, "reply": "Haan bhai suna, abhi server sync ho raha hai.", "mood": "happy"}
+    return {"wake": True, "reply": "Haan bhai suna, abhi server sync ho raha hai.", "mood": "happy", "tgMsg": "", "clearMem": False}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -454,8 +680,19 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0") or 0)
             raw_body = self.rfile.read(length) if length > 0 else b""
             secret_hdr = self.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+            # Detect Telegram /new, /reset, /clear immediately so voice memory stays 100% synced!
+            try:
+                upd = json.loads(raw_body.decode("utf-8", errors="ignore")) if raw_body else {}
+                tg_txt = str((upd.get("message") or upd.get("edited_message") or {}).get("text", "")).strip()
+                tg_low = tg_txt.lower()
+                if tg_low.startswith("/new") or tg_low.startswith("/reset") or tg_low.startswith("/clear"):
+                    print(f"[SessionSync] Telegram command {tg_txt!r} -> resetting voice session memory")
+                    _clear_all_session_memory()
+                elif tg_txt and not tg_txt.startswith("/"):
+                    _append_session_turn(f"[Telegram] {tg_txt}", "")
+            except Exception:
+                pass
             # Forward Telegram webhook update to internal Hermes Telegram adapter (port 8443)
-            import time
             last_err = None
             for _ in range(18):
                 try:
@@ -566,6 +803,22 @@ class Handler(BaseHTTPRequestHandler):
                 return
             ans = _ask_hermes_unified(transcript, user_name=user_name) or _fallback_gemini_reply(transcript, user_name=user_name)
             reply = _clean_ascii_hinglish(ans.get("reply", ""))
+            tg_msg = str(ans.get("tgMsg", "") or "").strip()
+            clear_mem = bool(ans.get("clearMem", False))
+
+            if clear_mem:
+                _clear_all_session_memory()
+                _send_telegram_direct("SathiBot: Session memory aur chat history clear kar di gayi hai. Naya session shuru!")
+            else:
+                # Guarantee Telegram delivery if user asked to send on Telegram
+                tlow = transcript.lower()
+                asked_tg = ("telegram" in tlow) and any(k in tlow for k in ("bhej", "send", "likh", "message", "msg", "bata", "notes", "note", "daal"))
+                if tg_msg:
+                    _send_telegram_direct(tg_msg)
+                elif asked_tg and reply:
+                    _send_telegram_direct(f"SathiBot Note: {reply}")
+                _append_session_turn(transcript, reply)
+
             audio_bytes = _gemini_tts_to_8k_audio(reply, voice, gain, fmt) if (want_tts and reply) else b""
             out_meta = {
                 "wake": True,
