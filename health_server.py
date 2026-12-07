@@ -410,9 +410,13 @@ def _clean_ascii_hinglish(text):
         return ""
     s = str(text)
     s = s.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"').replace("—", "-").replace("–", "-")
+    s = s.replace("&", " aur ").replace("%", " percent ").replace("@", " at ")
     s = re.sub(r'[*_`#]+', '', s)
     s = s.encode("ascii", "ignore").decode("ascii")
     s = re.sub(r'\s+', ' ', s).strip()
+    s = re.sub(r'^(?:SathiBot|Sathi|Reply|Assistant|Bot)\s*[:\-]\s*', '', s, flags=re.I)
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        s = s[1:-1].strip()
     return s
 
 
@@ -541,10 +545,11 @@ def _gemini_tts_to_8k_audio(text, voice_name="Puck", gain_pct=75, fmt="adpcm"):
         voice_name = "Puck"
     gain_pct = max(30, min(95, int(gain_pct)))
 
+    # Pass pure spoken text only so Gemini TTS never speaks an English wrapper prompt aloud
     body = json.dumps({
         "contents": [{
             "parts": [{
-                "text": f"Read aloud only this exact Hinglish sentence naturally and cheerfully, do not add extra words: '{clean_text}'"
+                "text": clean_text
             }]
         }],
         "generationConfig": {
@@ -601,19 +606,28 @@ def _gemini_tts_to_8k_audio(text, voice_name="Puck", gain_pct=75, fmt="adpcm"):
         if a > peak:
             peak = a
 
+    # Trim tiny leading dead silence cleanly (keep 20ms pre-pad) before gain & ADPCM
+    first_active = 0
+    for i, s in enumerate(pcm8k):
+        if s > 120 or s < -120:
+            first_active = i
+            break
+    if first_active > 160:
+        pcm8k = pcm8k[first_active - 160:]
+
     # Smart vocal gain normalization so PAM8403 speaker stays crisp & loud without clipping
     target_peak = (30000 * gain_pct) // 95
     scale = min(2.8, target_peak / peak) if peak > 300 else 1.0
 
     if fmt != "adpcm":
-        out = bytearray(usable_triples)
+        out = bytearray(len(pcm8k))
         for i, s in enumerate(pcm8k):
             v = 128 + int((s * scale) / 256.0)
             out[i] = 0 if v < 0 else (255 if v > 255 else v)
         return bytes(out)
 
     # Encode signed 16-bit 8kHz -> packed 4-bit IMA ADPCM (even sample=low nibble, odd=high nibble)
-    n_pairs = usable_triples // 2
+    n_pairs = len(pcm8k) // 2
     out = bytearray(n_pairs)
     pred = 0
     step_idx = 0
@@ -676,7 +690,7 @@ def _ask_hermes_unified(transcript, user_name="Juber"):
         f"You are SathiBot, {clean_user}'s warm, clever, loyal desk buddy AND unified Telegram @Indiasikshabot brain. "
         f"Learned facts about {clean_user}: [{facts_str}]. "
         "Personalize replies based on what you know about him, and remember the previous conversation turns provided in chat history! "
-        "Reply in natural, warm ASCII Roman Hinglish (no markdown, no asterisks, no emojis, no Devanagari, max 190 chars). "
+        "Start directly with the answer in natural, warm ASCII Roman Hinglish (no English filler intros like 'Sure'/'Here is', no markdown, no asterisks, no emojis, no Devanagari, max 190 chars). "
         "Important commands in ||CTRL:...|| at the VERY END of your reply:\n"
         "- If user wants to send a message, note, summary, or reminder on Telegram, "
         "PUT the full clear Telegram message inside \"tgMsg\": \"...\" (bridge sends tgMsg directly!).\n"
@@ -755,7 +769,7 @@ def _ask_gemini_sathi_chat(transcript, user_name="Juber"):
         f"Recent conversation memory: [{hist_txt}]. "
         f"{clean_user} now said: '{transcript}'. "
         "Adapt your tone and answer personally using what you know about him and the chat history! "
-        "Keep reply natural warm ASCII Roman Hinglish (no emojis/Devanagari, max 175 chars, concise for voice). "
+        "Start directly with the answer in warm ASCII Roman Hinglish (NEVER start with English intros like 'Sure', 'Here is', or 'Okay', no emojis/Devanagari, max 175 chars, concise for voice). "
         "Hardware openApp: 'face'|'dino'|'settings'|'portal' or ''. "
         "cmd: 'tts_puck'|'tts_kore'|'tts_zeph'|'tts_fenr'|'tts_beep'|'vol_up'|'vol_down'|'hide_text'|'show_text'|'free_off' or ''. "
         "If user tells you a new personal fact/like/habit/goal, set saveFact concisely. "
