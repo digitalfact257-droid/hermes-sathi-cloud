@@ -23,9 +23,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERMES_HOME = os.environ.get("HERMES_HOME", "/opt/data")
 QUEUE_PATH = os.path.join(HERMES_HOME, "sathi_device_queue.json")
 SESSION_STATE_PATH = os.path.join(HERMES_HOME, "sathi_active_session.json")
+PROFILE_PATH = os.path.join(HERMES_HOME, "sathi_user_profile.json")
+FIREBASE_PROFILE_URL = "https://like-boostgame-default-rtdb.firebaseio.com/buddy/hermes_profile.json"
+FIREBASE_SEED_MEMORY_URL = "https://like-boostgame-default-rtdb.firebaseio.com/buddy/memory.json"
 BRIDGE_SECRET = os.environ.get("SATHI_BRIDGE_KEY", "sathi_hermes_2026")
 ALLOWED_VOICES = {"Puck", "Kore", "Zephyr", "Fenrir"}
 _LOCK = threading.Lock()
+_PROFILE_LOCK = threading.Lock()
+_PROFILE_HYDRATED = False
 
 
 def _read_env_var(name, default=""):
@@ -227,6 +232,140 @@ def _clear_all_session_memory():
                 print(f"[SessionSync] DB clear note: {e}")
 
 
+def _sync_profile_to_firebase_bg(prof):
+    def _push():
+        try:
+            payload = json.dumps({"facts": prof.get("facts", []), "updated_at": int(time.time())}).encode("utf-8")
+            req = urllib.request.Request(
+                FIREBASE_PROFILE_URL,
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="PUT",
+            )
+            with urllib.request.urlopen(req, timeout=8):
+                pass
+        except Exception as e:
+            print(f"[Profile] Firebase backup note: {e}")
+    threading.Thread(target=_push, daemon=True).start()
+
+
+def _load_user_profile():
+    """Load SathiBot learned profile; hydrate from Firebase cloud backup on cold container start."""
+    global _PROFILE_HYDRATED
+    with _PROFILE_LOCK:
+        prof = {"facts": []}
+        if os.path.exists(PROFILE_PATH):
+            try:
+                with open(PROFILE_PATH, "r") as f:
+                    d = json.load(f)
+                if isinstance(d, dict) and isinstance(d.get("facts"), list):
+                    prof["facts"] = [str(x).strip() for x in d["facts"] if str(x).strip()]
+            except Exception:
+                pass
+        if not _PROFILE_HYDRATED and not prof["facts"]:
+            _PROFILE_HYDRATED = True
+            for url in (FIREBASE_PROFILE_URL, FIREBASE_SEED_MEMORY_URL):
+                try:
+                    with urllib.request.urlopen(url, timeout=4) as r:
+                        raw = json.loads(r.read().decode("utf-8") or "{}")
+                    if isinstance(raw, dict):
+                        if isinstance(raw.get("facts"), list) and raw["facts"]:
+                            prof["facts"] = [str(x).strip() for x in raw["facts"] if str(x).strip()][:20]
+                            break
+                        if isinstance(raw.get("facts"), str) and raw["facts"].strip():
+                            parts = [x.strip() for x in re.split(r'[;\n]+', raw["facts"]) if x.strip()]
+                            if parts:
+                                prof["facts"] = parts[:20]
+                                break
+                except Exception:
+                    continue
+            if prof["facts"]:
+                try:
+                    os.makedirs(os.path.dirname(PROFILE_PATH), exist_ok=True)
+                    with open(PROFILE_PATH, "w") as f:
+                        json.dump(prof, f, ensure_ascii=False)
+                except Exception:
+                    pass
+        _PROFILE_HYDRATED = True
+        return prof
+
+
+def _save_user_profile(facts_list, sync_cloud=True):
+    with _PROFILE_LOCK:
+        clean = []
+        seen = set()
+        for item in facts_list:
+            s = _clean_ascii_hinglish(item)[:110]
+            k = s.lower()
+            if s and k not in seen:
+                seen.add(k)
+                clean.append(s)
+        prof = {"facts": clean[-20:]}
+        try:
+            os.makedirs(os.path.dirname(PROFILE_PATH), exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(PROFILE_PATH))
+            with os.fdopen(fd, "w") as f:
+                json.dump(prof, f, ensure_ascii=False)
+            os.replace(tmp, PROFILE_PATH)
+        except Exception:
+            pass
+        if sync_cloud:
+            _sync_profile_to_firebase_bg(prof)
+        return prof["facts"]
+
+
+def _add_profile_fact(new_fact):
+    if not new_fact or not new_fact.strip():
+        return
+    prof = _load_user_profile()
+    facts = prof.get("facts", [])
+    facts.append(new_fact.strip())
+    _save_user_profile(facts, sync_cloud=True)
+
+
+def _learn_from_turn_bg(transcript, reply, user_name="Juber"):
+    """Zero-latency background auto-learner: learns Juber's habits, projects, likes & context."""
+    def _worker():
+        gkey = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
+        if not gkey or not transcript or len(transcript) < 6:
+            return
+        prof = _load_user_profile()
+        existing = prof.get("facts", [])
+        prompt = (
+            f"Existing learned facts about {user_name}: {json.dumps(existing)}. "
+            f"New voice turn -> User: '{transcript}' | Bot: '{reply}'. "
+            "If the user revealed ANY new lasting personal fact, hobby, dislike, name, location, ongoing project, habit, or preference "
+            "(not temporary one-time chatter), output JSON: {\"add\":[\"short ASCII fact\"],\"remove\":[\"exact obsolete fact if updated\"]}. "
+            "If nothing lasting to learn, return {\"add\":[],\"remove\":[]}."
+        )
+        body = json.dumps({
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"thinkingConfig": {"thinkingLevel": "minimal"}, "responseMimeType": "application/json", "maxOutputTokens": 120},
+        }).encode("utf-8")
+        try:
+            req = urllib.request.Request(
+                f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite-preview:generateContent?key={gkey}",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            for p in reversed(data.get("candidates", [{}])[0].get("content", {}).get("parts", [])):
+                if not p.get("thought") and p.get("text"):
+                    parsed = json.loads(p["text"].strip())
+                    adds = [str(x).strip() for x in parsed.get("add", []) if str(x).strip()]
+                    rems = {str(x).strip().lower() for x in parsed.get("remove", []) if str(x).strip()}
+                    if adds or rems:
+                        updated = [x for x in existing if x.lower() not in rems] + adds
+                        _save_user_profile(updated, sync_cloud=True)
+                        print(f"[AutoLearn] Added={adds} Removed={list(rems)}")
+                    break
+        except Exception:
+            pass
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 def _ist_now_str():
     ist = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
     return ist.strftime("%Y-%m-%d (%a) %H:%M (%I:%M %p) IST")
@@ -278,27 +417,34 @@ def _clean_ascii_hinglish(text):
 
 
 def _gemini_transcribe_and_gate(wav_bytes, require_wake=False):
-    """Verify Hindi/Hinglish/English speech (and optional 'Sathi' wake word in one-shot mode)."""
+    """Verify speech, optional 'Sathi' wake word, and classify Task (Hermes) vs Normal Chat (Gemini)."""
     gkey = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
     if not gkey or len(wav_bytes) <= 44:
-        return False, False, ""
+        return False, False, False, ""
     b64 = base64.b64encode(wav_bytes).decode("ascii")
+    task_rule = (
+        "Also classify isTask: true ONLY if user wants an external action/tool (send Telegram message/note, set reminder/cron/task, "
+        "live web/news/weather search, coding/script/skill creation, or wipe/delete memory); "
+        "false for normal chat, greetings, jokes, sharing personal feelings/info, casual Q&A, or opening Dino/Settings."
+    )
     if require_wake:
         prompt = (
             "Listen carefully to this 8kHz microphone clip from Juber's desk buddy 'Sathi'. "
             "1) Did the speaker call 'Sathi', 'Saathi', 'Sati', 'SathiBot', or 'Hey Sathi'? "
-            "If NOT (background noise, coughing, unrelated talk), return {\"wake\":false,\"onlyWake\":false,\"transcript\":\"\"}. "
-            "2) If YES and they ONLY called the wake name with no question/command yet, return {\"wake\":true,\"onlyWake\":true,\"transcript\":\"\"}. "
-            "3) If YES and they ALSO spoke a question/command in the same breath (like 'Sathi time kya hua' or 'Hey Sathi ek joke sunao'), "
-            "return {\"wake\":true,\"onlyWake\":false,\"transcript\":\"exact clean Hinglish question/command without the wake word\"}."
+            "If NOT (background noise, coughing, unrelated talk), return {\"wake\":false,\"onlyWake\":false,\"isTask\":false,\"transcript\":\"\"}. "
+            "2) If YES and they ONLY called the wake name with no question/command yet, return {\"wake\":true,\"onlyWake\":true,\"isTask\":false,\"transcript\":\"\"}. "
+            "3) If YES and they ALSO spoke a question/command in the same breath, "
+            "return {\"wake\":true,\"onlyWake\":false,\"isTask\":true/false,\"transcript\":\"exact clean Hinglish words without wake word\"}. "
+            + task_rule
         )
     else:
         prompt = (
             "Listen carefully to this 8kHz audio from Juber's desk buddy microphone. "
             "ONLY accept clear Hindi, Hinglish, or English speech meant for SathiBot. "
-            "If audio is silence, fan/ambient noise, coughing, unintelligible mumble, or another language like Bengali/Tamil, "
-            "return {\"wake\":false,\"onlyWake\":false,\"transcript\":\"\"}. "
-            "Otherwise return JSON ONLY: {\"wake\":true,\"onlyWake\":false,\"transcript\":\"exact clean Hinglish/Hindi words spoken\"}."
+            "If audio is silence, fan/ambient noise, coughing, mumble, or unrelated language like Bengali/Tamil, "
+            "return {\"wake\":false,\"onlyWake\":false,\"isTask\":false,\"transcript\":\"\"}. "
+            "Otherwise return JSON ONLY: {\"wake\":true,\"onlyWake\":false,\"isTask\":true/false,\"transcript\":\"exact clean Hinglish/Hindi words\"}. "
+            + task_rule
         )
     body = json.dumps({
         "contents": [{
@@ -310,7 +456,7 @@ def _gemini_transcribe_and_gate(wav_bytes, require_wake=False):
         "generationConfig": {
             "thinkingConfig": {"thinkingLevel": "low"},
             "responseMimeType": "application/json",
-            "maxOutputTokens": 180,
+            "maxOutputTokens": 190,
         },
     }).encode("utf-8")
     for model in ("gemini-3.1-flash-lite-preview", "gemini-2.5-flash-lite", "gemini-2.5-flash"):
@@ -334,11 +480,12 @@ def _gemini_transcribe_and_gate(wav_bytes, require_wake=False):
                 return (
                     bool(parsed.get("wake", False)),
                     bool(parsed.get("onlyWake", False)),
+                    bool(parsed.get("isTask", False)),
                     str(parsed.get("transcript", "")).strip(),
                 )
         except Exception:
             continue
-    return False, False, ""
+    return False, False, False, ""
 
 
 def _gemini_verify_wake_word(wav_bytes):
@@ -515,30 +662,34 @@ def _gemini_tts_to_8k_audio(text, voice_name="Puck", gain_pct=75, fmt="adpcm"):
 
 
 def _ask_hermes_unified(transcript, user_name="Juber"):
-    """Send SathiBot hardware voice turn into live Hermes Agent Gateway with active Telegram session & memory."""
+    """Route tasks/tools/Telegram/reminders to live Hermes Agent Gateway with learned user profile & active session."""
     api_srv_key = _read_env_var("API_SERVER_KEY")
     if not api_srv_key:
         return None
 
     tg_sess_id, tg_sess_key, history = _sync_session_and_history()
+    prof = _load_user_profile()
+    facts_str = "; ".join(prof.get("facts", [])) or "None yet"
     clean_user = _clean_ascii_hinglish(user_name) or "Juber"
     sys_msg = (
         f"[SOURCE: SATHIBOT_HARDWARE_VOICE | ExactTime: {_ist_now_str()} | User: {clean_user}]\n"
-        "You are SathiBot (same unified AI brain & memory as Telegram @Indiasikshabot). "
-        "You MUST remember and use the previous conversation turns provided in chat history! "
-        "Reply in clear, warm, ASCII Roman Hinglish (no markdown, no asterisks, no emojis, no Devanagari, max 190 chars). "
+        f"You are SathiBot, {clean_user}'s warm, clever, loyal desk buddy AND unified Telegram @Indiasikshabot brain. "
+        f"Learned facts about {clean_user}: [{facts_str}]. "
+        "Personalize replies based on what you know about him, and remember the previous conversation turns provided in chat history! "
+        "Reply in natural, warm ASCII Roman Hinglish (no markdown, no asterisks, no emojis, no Devanagari, max 190 chars). "
         "Important commands in ||CTRL:...|| at the VERY END of your reply:\n"
-        "- If user wants to send a message, note, summary, or reminder on Telegram (e.g. 'telegram pe bhejo', 'telegram me msg karo'), "
-        "PUT the full clear Telegram message inside \"tgMsg\": \"...\" (do NOT run sathi_ctl.py telegram separately, the bridge delivers tgMsg instantly!).\n"
+        "- If user wants to send a message, note, summary, or reminder on Telegram, "
+        "PUT the full clear Telegram message inside \"tgMsg\": \"...\" (bridge sends tgMsg directly!).\n"
         "- If user says to delete/clear chat memory or start a fresh session, set \"clearMem\": true.\n"
+        "- If user reveals a new personal fact/preference, optionally put it in \"saveFact\".\n"
         "- Hardware OLED only has 'face', 'dino', 'settings', 'portal' modes.\n"
-        "Format: ||CTRL:{\"mood\":\"happy\",\"openApp\":\"\",\"cmd\":\"\",\"tgMsg\":\"\",\"clearMem\":false}||"
+        "Format: ||CTRL:{\"mood\":\"happy\",\"openApp\":\"\",\"cmd\":\"\",\"tgMsg\":\"\",\"saveFact\":\"\",\"clearMem\":false}||"
     )
     msgs = [{"role": "system", "content": sys_msg}]
     for h in history:
         if h.get("role") in ("user", "assistant") and h.get("content"):
             msgs.append({"role": h["role"], "content": h["content"]})
-    msgs.append({"role": "user", "content": f"{clean_user} (voice): {transcript}"})
+    msgs.append({"role": "user", "content": f"{clean_user} (voice task): {transcript}"})
 
     payload = json.dumps({
         "model": "hermes-agent",
@@ -579,6 +730,7 @@ def _ask_hermes_unified(transcript, user_name="Juber"):
             "openApp": str(ctrl.get("openApp", "") or ""),
             "cmd": str(ctrl.get("cmd", "") or ""),
             "tgMsg": str(ctrl.get("tgMsg", "") or "").strip(),
+            "saveFact": str(ctrl.get("saveFact", "") or "").strip(),
             "clearMem": bool(ctrl.get("clearMem", False)),
         }
     except Exception as e:
@@ -586,25 +738,33 @@ def _ask_hermes_unified(transcript, user_name="Juber"):
         return None
 
 
-def _fallback_gemini_reply(transcript, user_name="Juber"):
+def _ask_gemini_sathi_chat(transcript, user_name="Juber"):
+    """Fast intelligent SathiBot path for normal conversation using learned user profile + live history."""
     gkey = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
     if not gkey:
-        return {"wake": True, "reply": "Hermes abhi start ho raha hai, ek second me try karo.", "mood": "happy", "tgMsg": "", "clearMem": False}
+        return {"wake": True, "reply": "Haan bhai suna, abhi key sync ho rahi hai.", "mood": "happy", "tgMsg": "", "saveFact": "", "clearMem": False}
     _, _, history = _sync_session_and_history()
+    prof = _load_user_profile()
+    facts_str = "; ".join(prof.get("facts", [])) or "None yet"
     clean_user = _clean_ascii_hinglish(user_name) or "Juber"
-    hist_txt = " | ".join(f"{h['role']}:{h['content'][:90]}" for h in history[-8:])
+    hist_txt = " | ".join(f"{h['role']}:{h['content'][:110]}" for h in history[-10:])
     prompt = (
-        f"Tu SathiBot hai. Time: {_ist_now_str()}. User: {clean_user}. "
-        f"Previous chat memory: [{hist_txt}]. "
-        f"User now said by voice: '{transcript}'. "
-        "Remember previous chat memory accurately! "
-        "If user asks to send a Telegram message/note, put the message in tgMsg. "
-        "If user asks to clear/delete memory, set clearMem=true. "
-        "Reply ONLY JSON: {\"reply\":\"ASCII Roman Hinglish max 130 chars\",\"mood\":\"happy\",\"openApp\":\"\",\"cmd\":\"\",\"tgMsg\":\"\",\"clearMem\":false}"
+        f"Tu SathiBot hai, {clean_user} ka smart, caring, witty desi AI dost aur desk buddy. "
+        f"ExactTime: {_ist_now_str()}. "
+        f"Things you learned about {clean_user}: [{facts_str}]. "
+        f"Recent conversation memory: [{hist_txt}]. "
+        f"{clean_user} now said: '{transcript}'. "
+        "Adapt your tone and answer personally using what you know about him and the chat history! "
+        "Keep reply natural warm ASCII Roman Hinglish (no emojis/Devanagari, max 175 chars, concise for voice). "
+        "Hardware openApp: 'face'|'dino'|'settings'|'portal' or ''. "
+        "cmd: 'tts_puck'|'tts_kore'|'tts_zeph'|'tts_fenr'|'tts_beep'|'vol_up'|'vol_down'|'hide_text'|'show_text'|'free_off' or ''. "
+        "If user tells you a new personal fact/like/habit/goal, set saveFact concisely. "
+        "If user asks to send a Telegram msg/note, set tgMsg. If user asks to clear memory, set clearMem=true. "
+        "Reply ONLY JSON: {\"reply\":\"...\",\"mood\":\"happy\",\"openApp\":\"\",\"cmd\":\"\",\"saveFact\":\"\",\"tgMsg\":\"\",\"clearMem\":false}"
     )
     body = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": 180},
+        "generationConfig": {"thinkingConfig": {"thinkingLevel": "low"}, "responseMimeType": "application/json", "maxOutputTokens": 220},
     }).encode("utf-8")
     for model in ("gemini-3.1-flash-lite-preview", "gemini-2.5-flash"):
         try:
@@ -626,16 +786,17 @@ def _fallback_gemini_reply(transcript, user_name="Juber"):
                 p = json.loads(txt)
                 return {
                     "wake": True,
-                    "reply": _clean_ascii_hinglish(p.get("reply", ""))[:150] or "Haan bhai suna!",
+                    "reply": _clean_ascii_hinglish(p.get("reply", ""))[:185] or "Haan bhai suna!",
                     "mood": str(p.get("mood", "happy") or "happy"),
                     "openApp": str(p.get("openApp", "") or ""),
                     "cmd": str(p.get("cmd", "") or ""),
+                    "saveFact": str(p.get("saveFact", "") or "").strip(),
                     "tgMsg": str(p.get("tgMsg", "") or "").strip(),
                     "clearMem": bool(p.get("clearMem", False)),
                 }
         except Exception:
             continue
-    return {"wake": True, "reply": "Haan bhai suna, abhi server sync ho raha hai.", "mood": "happy", "tgMsg": "", "clearMem": False}
+    return {"wake": True, "reply": "Haan bhai suna, dubara bolo thoda sa.", "mood": "happy", "tgMsg": "", "saveFact": "", "clearMem": False}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -783,8 +944,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(meta)
                 return
             wav_bytes = self.rfile.read(length)
-            wake, only_wake, transcript = _gemini_transcribe_and_gate(wav_bytes, require_wake=require_wake)
-            print(f"[ESP32 Talk] user={user_name!r} reqWake={require_wake} wake={wake} onlyWake={only_wake} text={transcript!r}")
+            wake, only_wake, is_task, transcript = _gemini_transcribe_and_gate(wav_bytes, require_wake=require_wake)
+            print(f"[ESP32 Talk] user={user_name!r} reqWake={require_wake} wake={wake} onlyWake={only_wake} task={is_task} text={transcript!r}")
             if not wake:
                 meta = json.dumps({"wake": False, "onlyWake": False, "reply": "", "mood": "happy", "openApp": "", "cmd": "", "pcmLen": 0}).encode("utf-8") + b"\n"
                 self.send_response(200)
@@ -801,23 +962,34 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(meta)
                 return
-            ans = _ask_hermes_unified(transcript, user_name=user_name) or _fallback_gemini_reply(transcript, user_name=user_name)
+
+            # Dual Smart Routing: Tasks -> Hermes Agent; Normal Chat -> Fast Adaptive Gemini SathiBot!
+            tlow = transcript.lower()
+            asked_tg = ("telegram" in tlow) and any(k in tlow for k in ("bhej", "send", "likh", "message", "msg", "bata", "notes", "note", "daal"))
+            if is_task or asked_tg:
+                ans = _ask_hermes_unified(transcript, user_name=user_name) or _ask_gemini_sathi_chat(transcript, user_name=user_name)
+            else:
+                ans = _ask_gemini_sathi_chat(transcript, user_name=user_name)
+
             reply = _clean_ascii_hinglish(ans.get("reply", ""))
             tg_msg = str(ans.get("tgMsg", "") or "").strip()
+            save_fact = str(ans.get("saveFact", "") or "").strip()
             clear_mem = bool(ans.get("clearMem", False))
 
             if clear_mem:
                 _clear_all_session_memory()
+                if any(k in tlow for k in ("sab", "profile", "mere baare", "everything")):
+                    _save_user_profile([], sync_cloud=True)
                 _send_telegram_direct("SathiBot: Session memory aur chat history clear kar di gayi hai. Naya session shuru!")
             else:
-                # Guarantee Telegram delivery if user asked to send on Telegram
-                tlow = transcript.lower()
-                asked_tg = ("telegram" in tlow) and any(k in tlow for k in ("bhej", "send", "likh", "message", "msg", "bata", "notes", "note", "daal"))
+                if save_fact:
+                    _add_profile_fact(save_fact)
                 if tg_msg:
                     _send_telegram_direct(tg_msg)
                 elif asked_tg and reply:
                     _send_telegram_direct(f"SathiBot Note: {reply}")
                 _append_session_turn(transcript, reply)
+                _learn_from_turn_bg(transcript, reply, user_name=user_name)
 
             audio_bytes = _gemini_tts_to_8k_audio(reply, voice, gain, fmt) if (want_tts and reply) else b""
             out_meta = {
@@ -849,12 +1021,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"wake": False, "reply": ""})
                 return
             wav_bytes = self.rfile.read(length)
-            wake, only_wake, transcript = _gemini_transcribe_and_gate(wav_bytes, require_wake=False)
-            print(f"[ESP32 Voice] bytes={len(wav_bytes)} wake={wake} text={transcript!r}")
+            wake, only_wake, is_task, transcript = _gemini_transcribe_and_gate(wav_bytes, require_wake=False)
+            print(f"[ESP32 Voice] bytes={len(wav_bytes)} wake={wake} task={is_task} text={transcript!r}")
             if not wake or not transcript:
                 self._send_json({"wake": False, "reply": ""})
                 return
-            ans = _ask_hermes_unified(transcript) or _fallback_gemini_reply(transcript)
+            if is_task:
+                ans = _ask_hermes_unified(transcript) or _ask_gemini_sathi_chat(transcript)
+            else:
+                ans = _ask_gemini_sathi_chat(transcript)
             self._send_json(ans)
             return
 
